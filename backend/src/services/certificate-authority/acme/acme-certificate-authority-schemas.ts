@@ -10,33 +10,66 @@ import {
 } from "../certificate-authority-schemas";
 import { AcmeDnsProvider } from "./acme-certificate-authority-enums";
 
-export const AcmeCertificateAuthorityConfigurationSchema = z.object({
-  dnsAppConnectionId: z.string().uuid().trim().describe(CertificateAuthorities.CONFIGURATIONS.ACME.dnsAppConnectionId),
+const AcmeDnsProviderConfigSchema = z
+  .object({
+    provider: z.nativeEnum(AcmeDnsProvider).describe(CertificateAuthorities.CONFIGURATIONS.ACME.provider),
+    hostedZoneId: z.string().trim().describe(CertificateAuthorities.CONFIGURATIONS.ACME.hostedZoneId)
+  })
+  // RFC 2136 can detect the zone from the DNS server; every other provider needs it
+  .superRefine(({ provider, hostedZoneId }, ctx) => {
+    if (!hostedZoneId && provider !== AcmeDnsProvider.Rfc2136) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.too_small,
+        minimum: 1,
+        type: "string",
+        inclusive: true,
+        path: ["hostedZoneId"],
+        message: "String must contain at least 1 character(s)"
+      });
+    }
+  });
+
+const BaseAcmeCertificateAuthorityConfigurationSchema = z.object({
+  dnsAppConnectionId: z
+    .string()
+    .uuid()
+    .trim()
+    .nullable()
+    .optional()
+    .describe(CertificateAuthorities.CONFIGURATIONS.ACME.dnsAppConnectionId),
   // soon, differentiate via the provider property
-  dnsProviderConfig: z
-    .object({
-      provider: z.nativeEnum(AcmeDnsProvider).describe(CertificateAuthorities.CONFIGURATIONS.ACME.provider),
-      hostedZoneId: z.string().trim().describe(CertificateAuthorities.CONFIGURATIONS.ACME.hostedZoneId)
-    })
-    // RFC 2136 can detect the zone from the DNS server; every other provider needs it
-    .superRefine(({ provider, hostedZoneId }, ctx) => {
-      if (!hostedZoneId && provider !== AcmeDnsProvider.Rfc2136) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.too_small,
-          minimum: 1,
-          type: "string",
-          inclusive: true,
-          path: ["hostedZoneId"],
-          message: "String must contain at least 1 character(s)"
-        });
-      }
-    }),
+  dnsProviderConfig: AcmeDnsProviderConfigSchema.nullable()
+    .optional()
+    .describe(CertificateAuthorities.CONFIGURATIONS.ACME.dnsProviderConfig),
   directoryUrl: z.string().url().trim().min(1).describe(CertificateAuthorities.CONFIGURATIONS.ACME.directoryUrl),
   accountEmail: z.string().trim().min(1).describe(CertificateAuthorities.CONFIGURATIONS.ACME.accountEmail),
   eabKid: z.string().trim().max(64).optional().describe(CertificateAuthorities.CONFIGURATIONS.ACME.eabKid),
   eabHmacKey: z.string().trim().max(512).optional().describe(CertificateAuthorities.CONFIGURATIONS.ACME.eabHmacKey),
-  dnsResolver: z.string().trim().ip().optional().describe(CertificateAuthorities.CONFIGURATIONS.ACME.dnsResolver)
+  dnsResolver: z.string().trim().ip().optional().describe(CertificateAuthorities.CONFIGURATIONS.ACME.dnsResolver),
+  enableUpstreamRevocation: z
+    .boolean()
+    .optional()
+    .describe(CertificateAuthorities.CONFIGURATIONS.ACME.enableUpstreamRevocation)
 });
+
+export const AcmeCertificateAuthorityConfigurationSchema = BaseAcmeCertificateAuthorityConfigurationSchema.superRefine(
+  ({ dnsAppConnectionId, dnsProviderConfig }, ctx) => {
+    if (dnsAppConnectionId && !dnsProviderConfig) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["dnsProviderConfig"],
+        message: "DNS provider configuration is required when a DNS App Connection is specified"
+      });
+    }
+    if (dnsProviderConfig && !dnsAppConnectionId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["dnsAppConnectionId"],
+        message: "DNS App Connection is required when DNS provider configuration is specified"
+      });
+    }
+  }
+);
 
 export const AcmeCertificateAuthorityCredentialsSchema = z.object({
   accountKey: z.string()
@@ -47,7 +80,7 @@ export const AcmeCertificateAuthoritySchema = BaseCertificateAuthoritySchema.ext
   configuration: AcmeCertificateAuthorityConfigurationSchema
 });
 
-const SanitizedAcmeCertificateAuthorityConfigurationSchema = AcmeCertificateAuthorityConfigurationSchema.omit({
+const SanitizedAcmeCertificateAuthorityConfigurationSchema = BaseAcmeCertificateAuthorityConfigurationSchema.omit({
   eabHmacKey: true
 });
 

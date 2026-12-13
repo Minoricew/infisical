@@ -1,3 +1,9 @@
+import { AcmeDnsProvider } from "@app/hooks/api/ca";
+
+export const ACME_DNS_PROVIDER_NONE = "none" as const;
+
+export type AcmeDnsProviderOption = AcmeDnsProvider | typeof ACME_DNS_PROVIDER_NONE;
+
 export const REQUIRED_EAB_DIRECTORIES = [
   "https://acme.digicert.com/v2/acme/directory",
   "https://acme.zerossl.com/v2/DV90",

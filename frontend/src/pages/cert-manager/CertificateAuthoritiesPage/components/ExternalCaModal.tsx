@@ -71,7 +71,7 @@ import { AdcsFields } from "./ExternalCaFields/AdcsFields";
 import { AwsAcmPublicCaFields } from "./ExternalCaFields/AwsAcmPublicCaFields";
 import { AwsPcaFields } from "./ExternalCaFields/AwsPcaFields";
 import { AzureAdCsFields } from "./ExternalCaFields/AzureAdCsFields";
-import { ZEROSSL_MAX_DNS_ZONES } from "./ExternalCaFields/constants";
+import { ACME_DNS_PROVIDER_NONE, ZEROSSL_MAX_DNS_ZONES } from "./ExternalCaFields/constants";
 import { DigiCertFields } from "./ExternalCaFields/DigiCertFields";
 import { ExternalCaDnsZonesSection } from "./ExternalCaFields/ExternalCaDnsZonesSection";
 import { ExternalCaHeader } from "./ExternalCaFields/ExternalCaHeader";
@@ -95,13 +95,14 @@ const areSameDnsZones = (savedZones: TDnsZoneLink[], submittedZones: TDnsZoneLin
 
 type ExternalCaConfigurationPayload =
   | {
-      dnsProviderConfig: { provider: AcmeDnsProvider; hostedZoneId: string };
+      dnsProviderConfig?: { provider: AcmeDnsProvider; hostedZoneId: string } | null;
       directoryUrl: string;
       accountEmail: string;
-      dnsAppConnectionId: string;
+      dnsAppConnectionId?: string | null;
       eabKid?: string;
       eabHmacKey?: string;
       dnsResolver?: string;
+      enableUpstreamRevocation?: boolean;
     }
   | { azureAdcsConnectionId: string }
   | { appConnectionId: string; caName?: string }
@@ -423,7 +424,8 @@ export const ExternalCaModal = ({ popUp, handlePopUpToggle, onComplete }: Props)
             accountEmail: "",
             eabKid: "",
             eabHmacKey: "",
-            dnsResolver: ""
+            dnsResolver: "",
+            enableUpstreamRevocation: true
           }
         };
     }
@@ -686,7 +688,8 @@ export const ExternalCaModal = ({ popUp, handlePopUpToggle, onComplete }: Props)
   };
 
   const { zones = [], isPending: isZonesPending = false } =
-    (dnsProvider && zonesByDnsProvider[dnsProvider]) || {};
+    (dnsProvider && dnsProvider !== ACME_DNS_PROVIDER_NONE && zonesByDnsProvider[dnsProvider]) ||
+    {};
 
   const prefilledCaIdRef = useRef<string | null>(null);
 
@@ -708,29 +711,42 @@ export const ExternalCaModal = ({ popUp, handlePopUpToggle, onComplete }: Props)
         prefilledCaIdRef.current = ca.id;
       };
 
-      if (ca.type === CaType.ACME && availableConnections?.length) {
-        const selectedConnection = availableConnections?.find(
-          (connection) => connection.id === ca.configuration.dnsAppConnectionId
+      if (ca.type === CaType.ACME) {
+        const hasDnsConfig = Boolean(
+          ca.configuration.dnsAppConnectionId && ca.configuration.dnsProviderConfig
         );
+        const selectedConnection = hasDnsConfig
+          ? availableConnections?.find(
+              (connection) => connection.id === ca.configuration.dnsAppConnectionId
+            )
+          : undefined;
 
         prefill({
           type: ca.type,
           name: ca.name,
           status: ca.status,
           configuration: {
-            dnsAppConnection: {
-              id: ca.configuration.dnsAppConnectionId,
-              name: selectedConnection?.name || ""
-            },
-            dnsProviderConfig: {
-              provider: ca.configuration.dnsProviderConfig.provider,
-              hostedZoneId: ca.configuration.dnsProviderConfig.hostedZoneId
-            },
+            dnsAppConnection: hasDnsConfig
+              ? {
+                  id: ca.configuration.dnsAppConnectionId || "",
+                  name: selectedConnection?.name || ""
+                }
+              : { id: "", name: "" },
+            dnsProviderConfig: hasDnsConfig
+              ? {
+                  provider: ca.configuration.dnsProviderConfig!.provider,
+                  hostedZoneId: ca.configuration.dnsProviderConfig!.hostedZoneId
+                }
+              : {
+                  provider: ACME_DNS_PROVIDER_NONE,
+                  hostedZoneId: ""
+                },
             directoryUrl: ca.configuration.directoryUrl,
             accountEmail: ca.configuration.accountEmail,
             eabKid: ca.configuration.eabKid,
             eabHmacKey: UNCHANGED_CREDENTIAL_SENTINEL,
-            dnsResolver: ca.configuration.dnsResolver || ""
+            dnsResolver: ca.configuration.dnsResolver || "",
+            enableUpstreamRevocation: ca.configuration.enableUpstreamRevocation ?? true
           }
         });
       } else if (ca.type === CaType.AZURE_AD_CS && availableConnections?.length) {
@@ -965,14 +981,21 @@ export const ExternalCaModal = ({ popUp, handlePopUpToggle, onComplete }: Props)
     let configPayload: ExternalCaConfigurationPayload;
 
     if (type === CaType.ACME && "dnsAppConnection" in formConfiguration) {
+      const hasDnsConfig = formConfiguration.dnsProviderConfig.provider !== ACME_DNS_PROVIDER_NONE;
       configPayload = {
-        dnsProviderConfig: formConfiguration.dnsProviderConfig,
+        dnsProviderConfig: hasDnsConfig
+          ? {
+              provider: formConfiguration.dnsProviderConfig.provider as AcmeDnsProvider,
+              hostedZoneId: formConfiguration.dnsProviderConfig.hostedZoneId
+            }
+          : null,
         directoryUrl: formConfiguration.directoryUrl,
         accountEmail: formConfiguration.accountEmail,
-        dnsAppConnectionId: formConfiguration.dnsAppConnection.id,
+        dnsAppConnectionId: hasDnsConfig ? formConfiguration.dnsAppConnection.id : null,
         eabKid: formConfiguration.eabKid,
         eabHmacKey: formConfiguration.eabHmacKey,
-        dnsResolver: formConfiguration.dnsResolver || undefined
+        dnsResolver: hasDnsConfig ? formConfiguration.dnsResolver || undefined : undefined,
+        enableUpstreamRevocation: formConfiguration.enableUpstreamRevocation
       };
     } else if (type === CaType.AZURE_AD_CS && "azureAdcsConnection" in formConfiguration) {
       configPayload = {
@@ -1260,7 +1283,11 @@ export const ExternalCaModal = ({ popUp, handlePopUpToggle, onComplete }: Props)
                         shouldDirty: true
                       });
                       // a "required" error from the previous provider is wrong for one whose zone is optional
-                      clearErrors("configuration.dnsProviderConfig.hostedZoneId");
+                      clearErrors([
+                        "configuration.dnsAppConnection",
+                        "configuration.dnsProviderConfig.hostedZoneId",
+                        "configuration.dnsResolver"
+                      ]);
                     }}
                   />
                 )}

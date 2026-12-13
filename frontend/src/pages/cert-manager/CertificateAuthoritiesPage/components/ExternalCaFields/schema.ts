@@ -5,6 +5,7 @@ import { DigiCertCaPurpose } from "@app/hooks/api/ca/types";
 import { slugSchema } from "@app/lib/schemas";
 
 import {
+  ACME_DNS_PROVIDER_NONE,
   DIGICERT_MAX_DNS_ZONES,
   REQUIRED_EAB_DIRECTORIES,
   ZEROSSL_MAX_DNS_ZONES
@@ -58,24 +59,13 @@ const baseSchema = z.object({
 const acmeConfigurationSchema = z
   .object({
     dnsAppConnection: z.object({
-      id: z.string().min(1, "DNS Connection is required"),
+      id: z.string(),
       name: z.string()
     }),
-    dnsProviderConfig: z
-      .object({
-        provider: z.nativeEnum(AcmeDnsProvider),
-        hostedZoneId: z.string().trim()
-      })
-      // RFC 2136 can detect the zone from the DNS server; every other provider needs it
-      .superRefine(({ provider, hostedZoneId }, ctx) => {
-        if (!hostedZoneId && provider !== AcmeDnsProvider.Rfc2136) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            message: "Hosted Zone ID is required",
-            path: ["hostedZoneId"]
-          });
-        }
-      }),
+    dnsProviderConfig: z.object({
+      provider: z.union([z.nativeEnum(AcmeDnsProvider), z.literal(ACME_DNS_PROVIDER_NONE)]),
+      hostedZoneId: z.string().trim()
+    }),
     directoryUrl: z.string().trim().min(1, "Directory URL is required").url("Must be a valid URL"),
     accountEmail: z
       .string()
@@ -88,9 +78,29 @@ const acmeConfigurationSchema = z
       .string()
       .ip({ message: "Must be a valid IP address" })
       .or(z.literal(""))
-      .optional()
+      .optional(),
+    enableUpstreamRevocation: z.boolean()
   })
   .superRefine((data, ctx) => {
+    const { provider, hostedZoneId } = data.dnsProviderConfig;
+    if (provider !== ACME_DNS_PROVIDER_NONE) {
+      if (!data.dnsAppConnection.id) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "DNS Connection is required",
+          path: ["dnsAppConnection"]
+        });
+      }
+      // RFC 2136 can detect the zone from the DNS server; every other provider needs it
+      if (!hostedZoneId && provider !== AcmeDnsProvider.Rfc2136) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Hosted Zone ID is required",
+          path: ["dnsProviderConfig", "hostedZoneId"]
+        });
+      }
+    }
+
     if (REQUIRED_EAB_DIRECTORIES.includes(data.directoryUrl)) {
       if (!data.eabKid || data.eabKid.trim() === "") {
         ctx.addIssue({

@@ -3488,16 +3488,17 @@ export const CertificateAuthorities = {
   },
   CONFIGURATIONS: {
     ACME: {
-      dnsAppConnectionId: `The ID of the App Connection to use for creating and managing DNS TXT records required for ACME domain validation. This connection must have permissions to create and delete TXT records in your DNS provider (e.g., Route53) for the ACME challenge process.`,
+      dnsAppConnectionId: `The ID of the App Connection to use for creating and managing DNS TXT records required for ACME domain validation. Omit or set to null when your ACME server or relay validates challenges without DNS-01 automation.`,
       directoryUrl: `The directory URL for the ACME Certificate Authority.`,
       accountEmail: `The email address for the ACME Certificate Authority.`,
       dnsProviderConfig:
-        "The DNS provider and zone where Infisical publishes the TXT records that answer the ACME DNS challenges.",
+        "The DNS provider and zone where Infisical publishes the TXT records that answer the ACME DNS challenges. Omit or set to null when your ACME server or relay validates challenges without DNS-01 automation.",
       provider: `The DNS provider for the ACME Certificate Authority.`,
       hostedZoneId: `The hosted zone ID for the ACME Certificate Authority. For Google Cloud DNS, use the managed zone resource name in the format projects/{projectId}/managedZones/{zoneName}. For DNS Server (RFC 2136), use the zone name (e.g. example.com), or pass an empty string to detect the zone from the DNS server.`,
       eabKid: `The External Account Binding (EAB) Key ID for the ACME Certificate Authority. Required if the ACME provider uses EAB.`,
       eabHmacKey: `The External Account Binding (EAB) HMAC key for the ACME Certificate Authority. Required if the ACME provider uses EAB.`,
-      dnsResolver: `An optional custom DNS resolver IP address to use for verifying DNS propagation during ACME challenges. Must be a valid IP address (e.g. 8.8.8.8). When not set, the system default DNS resolver is used.`
+      dnsResolver: `An optional custom DNS resolver IP address to use for verifying DNS propagation during ACME challenges. Must be a valid IP address (e.g. 8.8.8.8). When not set, the system default DNS resolver is used.`,
+      enableUpstreamRevocation: `Whether revoking a certificate in Infisical also submits a revokeCert request to the upstream ACME server. Defaults to true. When set to false, revoking only updates the certificate status locally in Infisical.`
     },
     DNS_ZONES: {
       provider: `The DNS provider that hosts the zone.`,

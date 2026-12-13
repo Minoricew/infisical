@@ -1261,9 +1261,15 @@ export const certificateServiceFactory = ({
     return records.find((record) => !record.deletedAt) ?? cert;
   };
 
+  const isAcmeUpstreamRevocationEnabled = (ca: TRevocationCa): boolean => {
+    if (ca.externalCa?.type !== CaType.ACME) return false;
+    const config = ca.externalCa.configuration as { enableUpstreamRevocation?: boolean } | null | undefined;
+    return config?.enableUpstreamRevocation ?? true;
+  };
+
   const $assertCertificateRevocable = async (cert: TRevocableCertificate, ca: TRevocationCa) => {
     if (cert.status === CertStatus.REVOKED) throw $alreadyRevokedError(cert);
-    if (ca.externalCa?.type === CaType.ACME) assertAcmeCertificateNotDeleted(cert, ca.name);
+    if (isAcmeUpstreamRevocationEnabled(ca)) assertAcmeCertificateNotDeleted(cert, ca.name);
     await $assertImportedCertificateIssuedByCa(cert, ca);
     await $validateRevocationPqcLicense(ca);
   };
@@ -1334,7 +1340,7 @@ export const certificateServiceFactory = ({
       ca.externalCa?.type === CaType.GODADDY ||
       ca.externalCa?.type === CaType.ZEROSSL ||
       ca.externalCa?.type === CaType.ADCS ||
-      ca.externalCa?.type === CaType.ACME
+      isAcmeUpstreamRevocationEnabled(ca)
     ) {
       const { alreadyRevoked } = await certificateAuthorityService.revokeCertificate({
         caId: ca.id,

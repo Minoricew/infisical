@@ -2,6 +2,7 @@ import { Control, Controller, UseFormSetValue } from "react-hook-form";
 import { Info } from "lucide-react";
 
 import {
+  Checkbox,
   Combobox,
   Field,
   FieldDescription,
@@ -26,7 +27,11 @@ import {
 } from "@app/hooks/api/ca/constants";
 
 import { AppConnectionSelectField } from "./AppConnectionSelectField";
-import { REQUIRED_EAB_DIRECTORIES } from "./constants";
+import {
+  ACME_DNS_PROVIDER_NONE,
+  AcmeDnsProviderOption,
+  REQUIRED_EAB_DIRECTORIES
+} from "./constants";
 import { GcpCloudDnsZoneFields } from "./GcpCloudDnsZoneFields";
 import { FormData } from "./schema";
 
@@ -35,7 +40,7 @@ export type TAcmeDnsZone = { id: string; name: string };
 type Props = {
   control: Control<FormData>;
   isExistingCa: boolean;
-  dnsProvider?: AcmeDnsProvider;
+  dnsProvider?: AcmeDnsProviderOption;
   directoryUrl?: string;
   dnsAppConnection: { id: string; name: string };
   availableConnections: TAvailableAppConnection[];
@@ -58,138 +63,157 @@ export const AcmeFields = ({
   isZonesPending,
   setValue,
   onDnsSelectionChange
-}: Props) => (
-  <>
-    <Controller
-      control={control}
-      name="configuration.dnsProviderConfig.provider"
-      defaultValue={AcmeDnsProvider.ROUTE53}
-      render={({ field: { onChange, value }, fieldState: { error } }) => (
-        <Field className="mb-4">
-          <FieldLabel>DNS Provider</FieldLabel>
-          <Select
-            value={value}
-            onValueChange={(val) => {
-              onChange(val);
-              setValue("configuration.dnsAppConnection", { id: "", name: "" });
-              onDnsSelectionChange();
-            }}
-            disabled={isExistingCa}
-          >
-            <SelectTrigger className="w-full" isError={Boolean(error)}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent position="popper">
-              {Object.values(AcmeDnsProvider).map((provider) => (
-                <SelectItem value={String(provider)} key={provider}>
-                  {ACME_DNS_PROVIDER_NAME_MAP[provider]}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <FieldError errors={[error]} />
-        </Field>
-      )}
-    />
-    <AppConnectionSelectField
-      control={control}
-      name="configuration.dnsAppConnection"
-      label="DNS App Connection"
-      onAfterChange={onDnsSelectionChange}
-      options={availableConnections}
-      createApp={dnsProvider ? ACME_DNS_PROVIDER_APP_CONNECTION_MAP[dnsProvider] : undefined}
-      isLoading={isPending}
-      tooltip={
-        dnsProvider
-          ? `${ACME_DNS_PROVIDER_NAME_MAP[dnsProvider]} uses the ${APP_CONNECTION_MAP[ACME_DNS_PROVIDER_APP_CONNECTION_MAP[dnsProvider]].name} App Connection. You can create one in the Organization Settings page.`
-          : "Select a DNS provider first"
-      }
-    />
-    {dnsProvider === AcmeDnsProvider.ROUTE53 && (
+}: Props) => {
+  const isNoneDnsProvider = dnsProvider === ACME_DNS_PROVIDER_NONE;
+  const activeDnsProvider = isNoneDnsProvider ? undefined : dnsProvider;
+
+  return (
+    <>
       <Controller
         control={control}
-        defaultValue=""
-        name="configuration.dnsProviderConfig.hostedZoneId"
-        render={({ field, fieldState: { error } }) => (
+        name="configuration.dnsProviderConfig.provider"
+        defaultValue={AcmeDnsProvider.ROUTE53}
+        render={({ field: { onChange, value }, fieldState: { error } }) => (
           <Field className="mb-4">
-            <FieldLabel>
-              Hosted Zone ID <span className="text-danger">*</span>
-            </FieldLabel>
-            <Input {...field} placeholder="Z040441124N1GOOMCQYX1" isError={Boolean(error)} />
+            <FieldLabel>DNS Provider</FieldLabel>
+            <Select
+              value={value}
+              onValueChange={(val) => {
+                onChange(val);
+                setValue("configuration.dnsAppConnection", { id: "", name: "" });
+                if (val === ACME_DNS_PROVIDER_NONE) {
+                  setValue("configuration.dnsResolver", "");
+                }
+                onDnsSelectionChange();
+              }}
+            >
+              <SelectTrigger className="w-full" isError={Boolean(error)}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent position="popper">
+                <SelectItem value={ACME_DNS_PROVIDER_NONE}>None</SelectItem>
+                {Object.values(AcmeDnsProvider).map((provider) => (
+                  <SelectItem value={String(provider)} key={provider}>
+                    {ACME_DNS_PROVIDER_NAME_MAP[provider]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {isNoneDnsProvider && (
+              <FieldDescription>
+                Skip automatic DNS-01 challenge records. Use this for ACME relays (such as
+                acme2certifier) that validate challenges without Infisical managing DNS.
+              </FieldDescription>
+            )}
             <FieldError errors={[error]} />
           </Field>
         )}
       />
-    )}
-    {dnsProvider === AcmeDnsProvider.Rfc2136 && (
-      <Controller
-        control={control}
-        defaultValue=""
-        name="configuration.dnsProviderConfig.hostedZoneId"
-        render={({ field, fieldState: { error } }) => (
-          <Field className="mb-4">
-            <FieldLabel>
-              Zone <span className="text-muted">(optional)</span>
-            </FieldLabel>
-            <FieldDescription>Leave empty to detect the zone from the DNS server.</FieldDescription>
-            <Input {...field} placeholder="example.com" isError={Boolean(error)} />
-            <FieldError errors={[error]} />
-          </Field>
-        )}
-      />
-    )}
-    {dnsProvider &&
-      dnsProvider !== AcmeDnsProvider.ROUTE53 &&
-      dnsProvider !== AcmeDnsProvider.GcpCloudDns &&
-      dnsProvider !== AcmeDnsProvider.Rfc2136 && (
-        <Controller
-          name="configuration.dnsProviderConfig.hostedZoneId"
+      {!isNoneDnsProvider && (
+        <AppConnectionSelectField
           control={control}
-          render={({ field: { value, onChange, ref }, fieldState: { error } }) => (
+          name="configuration.dnsAppConnection"
+          label="DNS App Connection"
+          onAfterChange={onDnsSelectionChange}
+          options={availableConnections}
+          createApp={
+            activeDnsProvider ? ACME_DNS_PROVIDER_APP_CONNECTION_MAP[activeDnsProvider] : undefined
+          }
+          isLoading={isPending}
+          tooltip={
+            activeDnsProvider
+              ? `${ACME_DNS_PROVIDER_NAME_MAP[activeDnsProvider]} uses the ${APP_CONNECTION_MAP[ACME_DNS_PROVIDER_APP_CONNECTION_MAP[activeDnsProvider]].name} App Connection. You can create one in the Organization Settings page.`
+              : "Select a DNS provider first"
+          }
+        />
+      )}
+      {activeDnsProvider === AcmeDnsProvider.ROUTE53 && (
+        <Controller
+          control={control}
+          defaultValue=""
+          name="configuration.dnsProviderConfig.hostedZoneId"
+          render={({ field, fieldState: { error } }) => (
             <Field className="mb-4">
               <FieldLabel>
-                Zone <span className="text-danger">*</span>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Info />
-                  </TooltipTrigger>
-                  <TooltipContent className="max-w-md">
-                    The DNS zone where Infisical creates the challenge TXT records. It must contain
-                    the domains you request certificates for.
-                  </TooltipContent>
-                </Tooltip>
+                Hosted Zone ID <span className="text-danger">*</span>
               </FieldLabel>
-              <Combobox
-                isClearable={false}
-                includeMissingSelectedOptions={false}
-                ref={ref}
-                isLoading={isZonesPending && !!dnsAppConnection.id}
-                isDisabled={!dnsAppConnection.id}
-                value={
-                  zones.find((zone) => zone.id === value) ||
-                  (value ? { id: value, name: value } : null)
-                }
-                onValueChange={(option) => {
-                  onChange(option.id);
-                }}
-                options={zones}
-                placeholder="Select a zone..."
-                getOptionLabel={(option) => option.name.replace(/\.$/, "")}
-                getOptionValue={(option) => option.id}
-                isError={Boolean(error)}
-              />
+              <Input {...field} placeholder="Z040441124N1GOOMCQYX1" isError={Boolean(error)} />
               <FieldError errors={[error]} />
             </Field>
           )}
         />
       )}
-    {dnsProvider === AcmeDnsProvider.GcpCloudDns && (
-      <GcpCloudDnsZoneFields
-        key={dnsAppConnection.id}
-        control={control}
-        connectionId={dnsAppConnection.id}
-      />
-    )}
+      {activeDnsProvider === AcmeDnsProvider.Rfc2136 && (
+        <Controller
+          control={control}
+          defaultValue=""
+          name="configuration.dnsProviderConfig.hostedZoneId"
+          render={({ field, fieldState: { error } }) => (
+            <Field className="mb-4">
+              <FieldLabel>
+                Zone <span className="text-muted">(optional)</span>
+              </FieldLabel>
+              <FieldDescription>
+                Leave empty to detect the zone from the DNS server.
+              </FieldDescription>
+              <Input {...field} placeholder="example.com" isError={Boolean(error)} />
+              <FieldError errors={[error]} />
+            </Field>
+          )}
+        />
+      )}
+      {activeDnsProvider &&
+        activeDnsProvider !== AcmeDnsProvider.ROUTE53 &&
+        activeDnsProvider !== AcmeDnsProvider.GcpCloudDns &&
+        activeDnsProvider !== AcmeDnsProvider.Rfc2136 && (
+          <Controller
+            name="configuration.dnsProviderConfig.hostedZoneId"
+            control={control}
+            render={({ field: { value, onChange, ref }, fieldState: { error } }) => (
+              <Field className="mb-4">
+                <FieldLabel>
+                  Zone <span className="text-danger">*</span>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Info />
+                    </TooltipTrigger>
+                    <TooltipContent className="max-w-md">
+                      The DNS zone where Infisical creates the challenge TXT records. It must
+                      contain the domains you request certificates for.
+                    </TooltipContent>
+                  </Tooltip>
+                </FieldLabel>
+                <Combobox
+                  isClearable={false}
+                  includeMissingSelectedOptions={false}
+                  ref={ref}
+                  isLoading={isZonesPending && !!dnsAppConnection.id}
+                  isDisabled={!dnsAppConnection.id}
+                  value={
+                    zones.find((zone) => zone.id === value) ||
+                    (value ? { id: value, name: value } : null)
+                  }
+                  onValueChange={(option) => {
+                    onChange(option.id);
+                  }}
+                  options={zones}
+                  placeholder="Select a zone..."
+                  getOptionLabel={(option) => option.name.replace(/\.$/, "")}
+                  getOptionValue={(option) => option.id}
+                  isError={Boolean(error)}
+                />
+                <FieldError errors={[error]} />
+              </Field>
+            )}
+          />
+        )}
+      {activeDnsProvider === AcmeDnsProvider.GcpCloudDns && (
+        <GcpCloudDnsZoneFields
+          key={dnsAppConnection.id}
+          control={control}
+          connectionId={dnsAppConnection.id}
+        />
+      )}
     <Controller
       control={control}
       defaultValue=""
@@ -316,29 +340,64 @@ export const AcmeFields = ({
         </Field>
       )}
     />
-    <Controller
-      control={control}
-      defaultValue=""
-      name="configuration.dnsResolver"
-      render={({ field, fieldState: { error } }) => (
-        <Field className="mb-4">
-          <FieldLabel>
-            DNS Resolver IP <span className="text-muted">(optional)</span>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Info />
-              </TooltipTrigger>
-              <TooltipContent className="max-w-md">
-                A custom DNS resolver IP address used to verify DNS propagation during ACME
-                challenges. Must be a valid IP (e.g. 8.8.8.8). Leave empty to use the system
-                default.
-              </TooltipContent>
-            </Tooltip>
-          </FieldLabel>
-          <Input {...field} placeholder="8.8.8.8" isError={Boolean(error)} />
-          <FieldError errors={[error]} />
-        </Field>
-      )}
-    />
-  </>
-);
+    {!isNoneDnsProvider && (
+      <Controller
+        control={control}
+        defaultValue=""
+        name="configuration.dnsResolver"
+        render={({ field, fieldState: { error } }) => (
+          <Field className="mb-4">
+            <FieldLabel>
+              DNS Resolver IP <span className="text-muted">(optional)</span>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Info />
+                </TooltipTrigger>
+                <TooltipContent className="max-w-md">
+                  A custom DNS resolver IP address used to verify DNS propagation during ACME
+                  challenges. Must be a valid IP (e.g. 8.8.8.8). Leave empty to use the system
+                  default.
+                </TooltipContent>
+              </Tooltip>
+            </FieldLabel>
+            <Input {...field} placeholder="8.8.8.8" isError={Boolean(error)} />
+            <FieldError errors={[error]} />
+          </Field>
+        )}
+      />
+    )}
+    <Field className="mb-4">
+      <FieldLabel>Upstream Capabilities</FieldLabel>
+      <FieldDescription>
+        Select the ACME operations supported by the upstream server.
+      </FieldDescription>
+      <Controller
+        control={control}
+        defaultValue
+        name="configuration.enableUpstreamRevocation"
+        render={({ field: { value, onChange } }) => (
+          <div className="mt-2 flex items-start gap-3">
+            <Checkbox
+              id="acme-enable-upstream-revocation"
+              variant="project"
+              isChecked={value ?? true}
+              onCheckedChange={(checked) => onChange(checked === true)}
+            />
+            <label
+              htmlFor="acme-enable-upstream-revocation"
+              className="cursor-pointer text-sm text-foreground"
+            >
+              Certificate Revocation
+              <span className="mt-1 block text-xs text-muted">
+                Send a revokeCert request to the upstream ACME server when revoking a certificate in
+                Infisical. If upstream fails, the certificate stays active locally. Uncheck to
+                revoke only locally in Infisical.
+              </span>
+            </label>
+          </div>
+        )}
+      />
+    </Field>
+    </>
+  );
+};

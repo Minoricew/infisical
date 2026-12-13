@@ -18,15 +18,16 @@ export type TAcmeCertificateAuthority = {
   enableDirectIssuance: boolean;
   hasDeleteProtection: boolean;
   configuration: {
-    dnsAppConnectionId: string;
-    dnsProviderConfig: {
+    dnsAppConnectionId?: string | null;
+    dnsProviderConfig?: {
       provider: AcmeDnsProvider;
       hostedZoneId: string;
-    };
+    } | null;
     directoryUrl: string;
     accountEmail: string;
     eabKid?: string;
     dnsResolver?: string;
+    enableUpstreamRevocation?: boolean;
   };
 };
 

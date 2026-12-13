@@ -1,7 +1,17 @@
-import { describe, expect, test } from "vitest";
+import { Knex } from "knex";
+import { describe, expect, test, vi } from "vitest";
 
+import type { TActorContext } from "@app/domains/lib/actor-context";
+
+import { CaStatus, CaType } from "../certificate-authority-enums";
+import { AcmeDnsProvider } from "./acme-certificate-authority-enums";
 import { AcmeProblemError, parseRetryAfterMs } from "./acme-certificate-authority-errors";
-import { getZoneRelativeAcmeChallengeName, toAcmeErrorLogFields } from "./acme-certificate-authority-fns";
+import {
+  AcmeCertificateAuthorityFns,
+  castDbEntryToAcmeCertificateAuthority,
+  getZoneRelativeAcmeChallengeName,
+  toAcmeErrorLogFields
+} from "./acme-certificate-authority-fns";
 
 describe("getZoneRelativeAcmeChallengeName", () => {
   test.each([
@@ -115,5 +125,276 @@ describe("parseRetryAfterMs", () => {
     const at = new Date(Date.now() + 120_000).toUTCString();
     expect(parseRetryAfterMs(at)).toBeGreaterThan(110_000);
     expect(parseRetryAfterMs(at)).toBeLessThanOrEqual(120_000);
+  });
+});
+
+describe("castDbEntryToAcmeCertificateAuthority", () => {
+  const baseCa = {
+    id: "ca-1",
+    name: "acme-relay",
+    projectId: "project-1",
+    status: CaStatus.ACTIVE,
+    enableDirectIssuance: false,
+    hasDeleteProtection: false
+  };
+
+  test("defaults enableUpstreamRevocation to true for legacy rows and keeps DNS config", () => {
+    const result = castDbEntryToAcmeCertificateAuthority({
+      ...baseCa,
+      externalCa: {
+        id: "ext-1",
+        caId: "ca-1",
+        type: CaType.ACME,
+        dnsAppConnectionId: "conn-1",
+        credentials: null,
+        configuration: {
+          dnsProvider: AcmeDnsProvider.Cloudflare,
+          hostedZoneId: "zone-1",
+          directoryUrl: "https://acme.example.com/directory",
+          accountEmail: "pki@example.com"
+        }
+      }
+    } as never);
+
+    expect(result.configuration).toEqual({
+      dnsAppConnectionId: "conn-1",
+      dnsProviderConfig: {
+        provider: AcmeDnsProvider.Cloudflare,
+        hostedZoneId: "zone-1"
+      },
+      directoryUrl: "https://acme.example.com/directory",
+      accountEmail: "pki@example.com",
+      eabKid: undefined,
+      eabHmacKey: undefined,
+      dnsResolver: undefined,
+      enableUpstreamRevocation: true
+    });
+  });
+
+  test("handles ACME CA without DNS app connection and preserves enableUpstreamRevocation=false", () => {
+    const result = castDbEntryToAcmeCertificateAuthority({
+      ...baseCa,
+      externalCa: {
+        id: "ext-1",
+        caId: "ca-1",
+        type: CaType.ACME,
+        dnsAppConnectionId: null,
+        credentials: null,
+        configuration: {
+          directoryUrl: "https://relay.example.com/directory",
+          accountEmail: "pki@example.com",
+          enableUpstreamRevocation: false
+        }
+      }
+    } as never);
+
+    expect(result.configuration).toEqual({
+      dnsAppConnectionId: undefined,
+      dnsProviderConfig: undefined,
+      directoryUrl: "https://relay.example.com/directory",
+      accountEmail: "pki@example.com",
+      eabKid: undefined,
+      eabHmacKey: undefined,
+      dnsResolver: undefined,
+      enableUpstreamRevocation: false
+    });
+  });
+});
+
+describe("AcmeCertificateAuthorityFns without DNS connection", () => {
+  const tx = {} as Knex;
+  const actor = { principal: { id: "user-1" }, org: { id: "org-1" } } as unknown as TActorContext;
+
+  test("creates an ACME CA without DNS app connection and defaults enableUpstreamRevocation to true", async () => {
+    const appConnectionDAL = { findById: vi.fn(), update: vi.fn() };
+    const appConnectionService = { validateAppConnectionUsageById: vi.fn() };
+    const externalCertificateAuthorityDAL = {
+      create: vi.fn().mockResolvedValue({ id: "ext-1" }),
+      update: vi.fn(),
+      findOne: vi.fn()
+    };
+    const certificateAuthorityDAL = {
+      create: vi.fn().mockResolvedValue({ id: "ca-1" }),
+      transaction: vi.fn().mockImplementation(async (run: (trx: Knex) => Promise<unknown>) => run(tx)),
+      findByIdWithAssociatedCa: vi.fn().mockResolvedValue({
+        id: "ca-1",
+        name: "acme-relay",
+        projectId: "project-1",
+        status: CaStatus.ACTIVE,
+        enableDirectIssuance: false,
+        hasDeleteProtection: false,
+        externalCa: {
+          id: "ext-1",
+          caId: "ca-1",
+          type: CaType.ACME,
+          dnsAppConnectionId: null,
+          credentials: null,
+          configuration: {
+            directoryUrl: "https://relay.example.com/directory",
+            accountEmail: "pki@example.com",
+            enableUpstreamRevocation: true
+          }
+        }
+      }),
+      updateById: vi.fn(),
+      findWithAssociatedCa: vi.fn(),
+      findById: vi.fn()
+    };
+
+    const fns = AcmeCertificateAuthorityFns({
+      appConnectionDAL,
+      appConnectionService,
+      certificateAuthorityDAL,
+      externalCertificateAuthorityDAL
+    } as never);
+
+    const created = await fns.createCertificateAuthority({
+      name: "acme-relay",
+      projectId: "project-1",
+      status: CaStatus.ACTIVE,
+      actor,
+      configuration: {
+        directoryUrl: "https://relay.example.com/directory",
+        accountEmail: "pki@example.com"
+      }
+    });
+
+    expect(appConnectionDAL.findById).not.toHaveBeenCalled();
+    expect(appConnectionService.validateAppConnectionUsageById).not.toHaveBeenCalled();
+    expect(externalCertificateAuthorityDAL.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        caId: "ca-1",
+        dnsAppConnectionId: null,
+        type: CaType.ACME,
+        configuration: expect.objectContaining({
+          directoryUrl: "https://relay.example.com/directory",
+          accountEmail: "pki@example.com",
+          enableUpstreamRevocation: true
+        }) as unknown
+      }),
+      tx
+    );
+    expect(created.configuration.dnsAppConnectionId).toBeUndefined();
+    expect(created.configuration.dnsProviderConfig).toBeUndefined();
+    expect(created.configuration.enableUpstreamRevocation).toBe(true);
+  });
+
+  test("updates an ACME CA to clear DNS connection and preserve/update enableUpstreamRevocation", async () => {
+    const appConnectionDAL = { findById: vi.fn(), update: vi.fn() };
+    const appConnectionService = { validateAppConnectionUsageById: vi.fn() };
+    const externalCertificateAuthorityDAL = {
+      create: vi.fn(),
+      update: vi.fn().mockResolvedValue(undefined),
+      findOne: vi.fn().mockResolvedValue({
+        caId: "ca-1",
+        configuration: {
+          directoryUrl: "https://relay.example.com/directory",
+          accountEmail: "pki@example.com",
+          eabHmacKey: "stored-hmac",
+          enableUpstreamRevocation: false
+        }
+      })
+    };
+    const certificateAuthorityDAL = {
+      create: vi.fn(),
+      transaction: vi.fn().mockImplementation(async (run: (trx: Knex) => Promise<unknown>) => run(tx)),
+      findByIdWithAssociatedCa: vi.fn().mockResolvedValue({
+        id: "ca-1",
+        name: "acme-relay",
+        projectId: "project-1",
+        status: CaStatus.ACTIVE,
+        enableDirectIssuance: false,
+        hasDeleteProtection: false,
+        externalCa: {
+          id: "ext-1",
+          caId: "ca-1",
+          type: CaType.ACME,
+          dnsAppConnectionId: null,
+          credentials: null,
+          configuration: {
+            directoryUrl: "https://relay.example.com/directory",
+            accountEmail: "pki@example.com",
+            eabHmacKey: "stored-hmac",
+            enableUpstreamRevocation: false
+          }
+        }
+      }),
+      updateById: vi.fn(),
+      findWithAssociatedCa: vi.fn(),
+      findById: vi.fn()
+    };
+
+    const fns = AcmeCertificateAuthorityFns({
+      appConnectionDAL,
+      appConnectionService,
+      certificateAuthorityDAL,
+      externalCertificateAuthorityDAL
+    } as never);
+
+    const updated = await fns.updateCertificateAuthority({
+      id: "ca-1",
+      actor,
+      configuration: {
+        directoryUrl: "https://relay.example.com/directory",
+        accountEmail: "pki@example.com",
+        dnsAppConnectionId: null,
+        dnsProviderConfig: null
+      }
+    });
+
+    expect(appConnectionDAL.findById).not.toHaveBeenCalled();
+    expect(externalCertificateAuthorityDAL.findOne).toHaveBeenCalledWith({ caId: "ca-1", type: CaType.ACME }, tx);
+    expect(externalCertificateAuthorityDAL.update).toHaveBeenCalledWith(
+      { caId: "ca-1", type: CaType.ACME },
+      expect.objectContaining({
+        dnsAppConnectionId: null,
+        configuration: expect.objectContaining({
+          eabHmacKey: "stored-hmac",
+          enableUpstreamRevocation: false
+        }) as unknown
+      }),
+      tx
+    );
+    expect(updated.configuration.enableUpstreamRevocation).toBe(false);
+  });
+
+  test("revokeCertificate skips upstream revocation when enableUpstreamRevocation is false", async () => {
+    const certificateAuthorityDAL = {
+      findByIdWithAssociatedCa: vi.fn().mockResolvedValue({
+        id: "ca-1",
+        name: "acme-relay",
+        projectId: "project-1",
+        status: CaStatus.ACTIVE,
+        enableDirectIssuance: false,
+        hasDeleteProtection: false,
+        externalCa: {
+          id: "ext-1",
+          caId: "ca-1",
+          type: CaType.ACME,
+          dnsAppConnectionId: null,
+          credentials: null,
+          configuration: {
+            directoryUrl: "https://relay.example.com/directory",
+            accountEmail: "pki@example.com",
+            enableUpstreamRevocation: false
+          }
+        }
+      })
+    };
+    const certificateDAL = { findOneLiveFirst: vi.fn() };
+
+    const fns = AcmeCertificateAuthorityFns({
+      certificateAuthorityDAL,
+      certificateDAL
+    } as never);
+
+    const result = await fns.revokeCertificate({
+      caId: "ca-1",
+      serialNumber: "01ab",
+      reason: "UNSPECIFIED" as never
+    });
+
+    expect(result).toEqual({ alreadyRevoked: false });
+    expect(certificateDAL.findOneLiveFirst).not.toHaveBeenCalled();
   });
 });

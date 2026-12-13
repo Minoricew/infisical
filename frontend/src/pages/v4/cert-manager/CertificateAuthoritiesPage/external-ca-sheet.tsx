@@ -5,6 +5,7 @@ import { DiscardChangesAlertDialog } from "@infisical/cipher/ui/alert-dialog";
 import { Badge } from "@infisical/cipher/ui/badge";
 import { Button } from "@infisical/cipher/ui/button";
 import { Card } from "@infisical/cipher/ui/card";
+import { Checkbox } from "@infisical/cipher/ui/checkbox";
 import { Combobox } from "@infisical/cipher/ui/combobox";
 import { DocumentationLink } from "@infisical/cipher/ui/documentation-link";
 import {
@@ -59,6 +60,8 @@ import { ConnectionField } from "./install/forms";
 import { CA_DOCS } from "./scope";
 
 const UNCHANGED_CREDENTIAL = "__INFISICAL_UNCHANGED__";
+const ACME_DNS_PROVIDER_NONE = "none" as const;
+type AcmeDnsProviderOption = AcmeDnsProvider | typeof ACME_DNS_PROVIDER_NONE;
 
 const replacementOf = (event: ChangeEvent<HTMLInputElement>) => {
   const { inputType, data } = event.nativeEvent as InputEvent;
@@ -204,7 +207,7 @@ const blank = (type: ExternalCaType) => ({
   name: "",
   status: CaStatus.ACTIVE,
   connectionId: "",
-  dnsProvider: AcmeDnsProvider.ROUTE53,
+  dnsProvider: AcmeDnsProvider.ROUTE53 as AcmeDnsProviderOption,
   hostedZoneId: "",
   gcpProjectId: "",
   directoryUrl: "",
@@ -212,6 +215,7 @@ const blank = (type: ExternalCaType) => ({
   eabKid: "",
   eabHmacKey: "",
   dnsResolver: "",
+  enableUpstreamRevocation: true,
   caName: "",
   certificateAuthorityArn: "",
   region: "",
@@ -235,19 +239,28 @@ const fromCa = (ca: TUnifiedCertificateAuthority): Draft | undefined => {
   if (ca.type === CaType.INTERNAL) return undefined;
   const base = { ...blank(ca.type), name: ca.name, status: ca.status };
   switch (ca.type) {
-    case CaType.ACME:
+    case CaType.ACME: {
+      const hasDnsConfig = Boolean(
+        ca.configuration.dnsAppConnectionId && ca.configuration.dnsProviderConfig
+      );
       return {
         ...base,
-        connectionId: ca.configuration.dnsAppConnectionId,
-        dnsProvider: ca.configuration.dnsProviderConfig.provider,
-        hostedZoneId: ca.configuration.dnsProviderConfig.hostedZoneId,
-        gcpProjectId: ca.configuration.dnsProviderConfig.hostedZoneId.split("/")[1] ?? "",
+        connectionId: hasDnsConfig ? (ca.configuration.dnsAppConnectionId ?? "") : "",
+        dnsProvider: hasDnsConfig
+          ? ca.configuration.dnsProviderConfig!.provider
+          : ACME_DNS_PROVIDER_NONE,
+        hostedZoneId: hasDnsConfig ? (ca.configuration.dnsProviderConfig?.hostedZoneId ?? "") : "",
+        gcpProjectId: hasDnsConfig
+          ? (ca.configuration.dnsProviderConfig?.hostedZoneId.split("/")[1] ?? "")
+          : "",
         directoryUrl: ca.configuration.directoryUrl,
         accountEmail: ca.configuration.accountEmail,
         eabKid: ca.configuration.eabKid ?? "",
         eabHmacKey: UNCHANGED_CREDENTIAL,
-        dnsResolver: ca.configuration.dnsResolver ?? ""
+        dnsResolver: ca.configuration.dnsResolver ?? "",
+        enableUpstreamRevocation: ca.configuration.enableUpstreamRevocation ?? true
       };
+    }
     case CaType.AZURE_AD_CS:
       return { ...base, connectionId: ca.configuration.azureAdcsConnectionId };
     case CaType.ADCS:
@@ -320,16 +333,24 @@ const toConfiguration = (
   savedZeroSslDnsZones?: TExternalCaDnsZone[]
 ) => {
   switch (draft.type) {
-    case CaType.ACME:
+    case CaType.ACME: {
+      const hasDnsConfig = draft.dnsProvider !== ACME_DNS_PROVIDER_NONE;
       return {
-        dnsProviderConfig: { provider: draft.dnsProvider, hostedZoneId: draft.hostedZoneId.trim() },
+        dnsProviderConfig: hasDnsConfig
+          ? {
+              provider: draft.dnsProvider as AcmeDnsProvider,
+              hostedZoneId: draft.hostedZoneId.trim()
+            }
+          : null,
         directoryUrl: draft.directoryUrl.trim(),
         accountEmail: draft.accountEmail.trim(),
-        dnsAppConnectionId: draft.connectionId,
+        dnsAppConnectionId: hasDnsConfig ? draft.connectionId : null,
         eabKid: draft.eabKid,
         eabHmacKey: draft.eabHmacKey,
-        dnsResolver: draft.dnsResolver || undefined
+        dnsResolver: hasDnsConfig ? draft.dnsResolver || undefined : undefined,
+        enableUpstreamRevocation: draft.enableUpstreamRevocation
       };
+    }
     case CaType.AZURE_AD_CS:
       return { azureAdcsConnectionId: draft.connectionId };
     case CaType.ADCS:
@@ -395,16 +416,19 @@ const validate = (draft: Draft, editing: boolean, csRequiresContact: boolean): E
     name: editing ? undefined : issue(slugSchema({ field: "Name" }), draft.name)
   };
   switch (draft.type) {
-    case CaType.ACME:
+    case CaType.ACME: {
+      const hasDnsConfig = draft.dnsProvider !== ACME_DNS_PROVIDER_NONE;
       return {
         ...errors,
-        connectionId: required(draft.connectionId, "Pick a DNS connection"),
+        connectionId: hasDnsConfig
+          ? required(draft.connectionId, "Pick a DNS connection")
+          : undefined,
         gcpProjectId:
-          draft.dnsProvider === AcmeDnsProvider.GcpCloudDns
+          hasDnsConfig && draft.dnsProvider === AcmeDnsProvider.GcpCloudDns
             ? required(draft.gcpProjectId, "Pick a GCP project")
             : undefined,
         hostedZoneId:
-          draft.dnsProvider === AcmeDnsProvider.Rfc2136
+          !hasDnsConfig || draft.dnsProvider === AcmeDnsProvider.Rfc2136
             ? undefined
             : required(draft.hostedZoneId, "Enter the hosted zone"),
         directoryUrl:
@@ -417,10 +441,12 @@ const validate = (draft: Draft, editing: boolean, csRequiresContact: boolean): E
           REQUIRED_EAB_DIRECTORIES.includes(draft.directoryUrl) && !draft.eabKid.trim()
             ? "This directory requires an EAB key identifier"
             : undefined,
-        dnsResolver: draft.dnsResolver
-          ? issue(z.string().ip({ message: "Must be a valid IP address" }), draft.dnsResolver)
-          : undefined
+        dnsResolver:
+          hasDnsConfig && draft.dnsResolver
+            ? issue(z.string().ip({ message: "Must be a valid IP address" }), draft.dnsResolver)
+            : undefined
       };
+    }
     case CaType.AWS_PCA:
       return {
         ...errors,
@@ -679,85 +705,103 @@ const GcpZoneFields = ({
   );
 };
 
-const AcmeFields = ({ draft, errors, projectId, editing, set, patch }: FieldsProps) => (
-  <>
-    <Field label="DNS provider" wide>
-      <Combobox
-        label="DNS provider"
-        value={draft.dnsProvider}
-        disabledReason={editing ? "The DNS provider can't be changed after creation" : undefined}
-        options={Object.values(AcmeDnsProvider).map((provider) => ({
-          value: provider,
-          label: ACME_DNS_PROVIDER_NAME_MAP[provider],
-          media: providerMedia("app-connection", ACME_DNS_PROVIDER_APP_CONNECTION_MAP[provider])
-        }))}
-        onValueChange={(next) =>
-          patch({
-            dnsProvider: next as AcmeDnsProvider,
-            connectionId: "",
-            hostedZoneId: "",
-            gcpProjectId: ""
-          })
-        }
-      />
-    </Field>
-    <ConnectionField
-      key={draft.dnsProvider}
-      app={ACME_DNS_PROVIDER_APP_CONNECTION_MAP[draft.dnsProvider]}
-      projectId={projectId}
-      label="DNS connection"
-      value={draft.connectionId}
-      error={errors.connectionId}
-      onChange={(id) => patch({ connectionId: id, hostedZoneId: "", gcpProjectId: "" })}
-    />
-    {draft.dnsProvider === AcmeDnsProvider.ROUTE53 && (
-      <Field label="Hosted zone ID" error={errors.hostedZoneId} wide>
-        <Input
-          value={draft.hostedZoneId}
-          mono
-          placeholder="Z040441124N1GOOMCQYX1"
-          invalid={Boolean(errors.hostedZoneId)}
-          onChange={(event) => set("hostedZoneId", event.target.value)}
-        />
-      </Field>
-    )}
-    {draft.dnsProvider === AcmeDnsProvider.GcpCloudDns && (
-      <GcpZoneFields
-        connectionId={draft.connectionId}
-        projectValue={draft.gcpProjectId}
-        zoneValue={draft.hostedZoneId}
-        errors={errors}
-        onProjectChange={(value) => patch({ gcpProjectId: value, hostedZoneId: "" })}
-        onZoneChange={(value) => set("hostedZoneId", value)}
-      />
-    )}
-    {draft.dnsProvider === AcmeDnsProvider.Rfc2136 && (
+const AcmeFields = ({ draft, errors, projectId, set, patch }: FieldsProps) => {
+  const isNoneDnsProvider = draft.dnsProvider === ACME_DNS_PROVIDER_NONE;
+  const activeDnsProvider = isNoneDnsProvider ? undefined : draft.dnsProvider;
+
+  return (
+    <>
       <Field
-        label="Zone"
-        optional
-        description="Leave empty to detect the zone from the DNS server."
-        error={errors.hostedZoneId}
+        label="DNS provider"
+        description={
+          isNoneDnsProvider
+            ? "Skip automatic DNS-01 challenge records. Use this for ACME relays (such as acme2certifier) that validate challenges without Infisical managing DNS."
+            : undefined
+        }
         wide
       >
-        <Input
-          value={draft.hostedZoneId}
-          mono
-          placeholder="example.com"
-          onChange={(event) => set("hostedZoneId", event.target.value)}
+        <Combobox
+          label="DNS provider"
+          value={draft.dnsProvider}
+          options={[
+            { value: ACME_DNS_PROVIDER_NONE, label: "None" },
+            ...Object.values(AcmeDnsProvider).map((provider) => ({
+              value: provider,
+              label: ACME_DNS_PROVIDER_NAME_MAP[provider],
+              media: providerMedia("app-connection", ACME_DNS_PROVIDER_APP_CONNECTION_MAP[provider])
+            }))
+          ]}
+          onValueChange={(next) =>
+            patch({
+              dnsProvider: next as AcmeDnsProviderOption,
+              connectionId: "",
+              hostedZoneId: "",
+              gcpProjectId: "",
+              ...(next === ACME_DNS_PROVIDER_NONE ? { dnsResolver: "" } : {})
+            })
+          }
         />
       </Field>
-    )}
-    {draft.dnsProvider !== AcmeDnsProvider.ROUTE53 &&
-      draft.dnsProvider !== AcmeDnsProvider.GcpCloudDns &&
-      draft.dnsProvider !== AcmeDnsProvider.Rfc2136 && (
-        <ZoneCombobox
-          provider={draft.dnsProvider}
-          connectionId={draft.connectionId}
-          value={draft.hostedZoneId}
-          error={errors.hostedZoneId}
-          onChange={(value) => set("hostedZoneId", value)}
+      {activeDnsProvider && (
+        <ConnectionField
+          key={activeDnsProvider}
+          app={ACME_DNS_PROVIDER_APP_CONNECTION_MAP[activeDnsProvider]}
+          projectId={projectId}
+          label="DNS connection"
+          value={draft.connectionId}
+          error={errors.connectionId}
+          onChange={(id) => patch({ connectionId: id, hostedZoneId: "", gcpProjectId: "" })}
         />
       )}
+      {activeDnsProvider === AcmeDnsProvider.ROUTE53 && (
+        <Field label="Hosted zone ID" error={errors.hostedZoneId} wide>
+          <Input
+            value={draft.hostedZoneId}
+            mono
+            placeholder="Z040441124N1GOOMCQYX1"
+            invalid={Boolean(errors.hostedZoneId)}
+            onChange={(event) => set("hostedZoneId", event.target.value)}
+          />
+        </Field>
+      )}
+      {activeDnsProvider === AcmeDnsProvider.GcpCloudDns && (
+        <GcpZoneFields
+          connectionId={draft.connectionId}
+          projectValue={draft.gcpProjectId}
+          zoneValue={draft.hostedZoneId}
+          errors={errors}
+          onProjectChange={(value) => patch({ gcpProjectId: value, hostedZoneId: "" })}
+          onZoneChange={(value) => set("hostedZoneId", value)}
+        />
+      )}
+      {activeDnsProvider === AcmeDnsProvider.Rfc2136 && (
+        <Field
+          label="Zone"
+          optional
+          description="Leave empty to detect the zone from the DNS server."
+          error={errors.hostedZoneId}
+          wide
+        >
+          <Input
+            value={draft.hostedZoneId}
+            mono
+            placeholder="example.com"
+            onChange={(event) => set("hostedZoneId", event.target.value)}
+          />
+        </Field>
+      )}
+      {activeDnsProvider &&
+        activeDnsProvider !== AcmeDnsProvider.ROUTE53 &&
+        activeDnsProvider !== AcmeDnsProvider.GcpCloudDns &&
+        activeDnsProvider !== AcmeDnsProvider.Rfc2136 && (
+          <ZoneCombobox
+            provider={activeDnsProvider}
+            connectionId={draft.connectionId}
+            value={draft.hostedZoneId}
+            error={errors.hostedZoneId}
+            onChange={(value) => set("hostedZoneId", value)}
+          />
+        )}
     <Field
       label="Directory URL"
       description="The ACME directory of the CA that issues your certificates."
@@ -831,24 +875,38 @@ const AcmeFields = ({ draft, errors, projectId, editing, set, patch }: FieldsPro
         }
       />
     </Field>
-    <Field
-      label="DNS resolver"
-      optional
-      description="A custom resolver IP used to check DNS propagation during challenges. Leave empty to use the system default."
-      error={errors.dnsResolver}
-      wide
-    >
-      <Input
-        width="md"
-        value={draft.dnsResolver}
-        mono
-        placeholder="8.8.8.8"
-        invalid={Boolean(errors.dnsResolver)}
-        onChange={(event) => set("dnsResolver", event.target.value)}
-      />
-    </Field>
-  </>
-);
+      {!isNoneDnsProvider && (
+        <Field
+          label="DNS resolver"
+          optional
+          description="A custom resolver IP used to check DNS propagation during challenges. Leave empty to use the system default."
+          error={errors.dnsResolver}
+          wide
+        >
+          <Input
+            width="md"
+            value={draft.dnsResolver}
+            mono
+            placeholder="8.8.8.8"
+            invalid={Boolean(errors.dnsResolver)}
+            onChange={(event) => set("dnsResolver", event.target.value)}
+          />
+        </Field>
+      )}
+      <Field
+        label="Upstream capabilities"
+        description="When checked, revoking a certificate sends a revokeCert request to the upstream ACME server and only marks it revoked locally if upstream succeeds. Uncheck to revoke locally only."
+        wide
+      >
+        <Checkbox
+          label="Revoke certificates"
+          checked={draft.enableUpstreamRevocation}
+          onCheckedChange={(checked) => set("enableUpstreamRevocation", checked === true)}
+        />
+      </Field>
+    </>
+  );
+};
 
 const RegionField = ({
   value,

@@ -219,13 +219,14 @@ type TOrderCertificateDeps = {
 };
 
 type DBConfigurationColumn = {
-  dnsProvider: string;
+  dnsProvider?: string;
   directoryUrl: string;
   accountEmail: string;
-  hostedZoneId: string;
+  hostedZoneId?: string;
   eabKid?: string;
   eabHmacKey?: string;
   dnsResolver?: string;
+  enableUpstreamRevocation?: boolean;
 };
 
 export const castDbEntryToAcmeCertificateAuthority = (
@@ -236,6 +237,7 @@ export const castDbEntryToAcmeCertificateAuthority = (
   }
 
   const dbConfigurationCol = ca.externalCa.configuration as DBConfigurationColumn;
+  const hasDnsConfig = Boolean(ca.externalCa.dnsAppConnectionId && dbConfigurationCol.dnsProvider);
 
   return {
     id: ca.id,
@@ -246,16 +248,19 @@ export const castDbEntryToAcmeCertificateAuthority = (
     projectId: ca.projectId,
     credentials: ca.externalCa.credentials,
     configuration: {
-      dnsAppConnectionId: ca.externalCa.dnsAppConnectionId as string,
-      dnsProviderConfig: {
-        provider: dbConfigurationCol.dnsProvider as AcmeDnsProvider,
-        hostedZoneId: dbConfigurationCol.hostedZoneId
-      },
+      dnsAppConnectionId: hasDnsConfig ? (ca.externalCa.dnsAppConnectionId as string) : undefined,
+      dnsProviderConfig: hasDnsConfig
+        ? {
+            provider: dbConfigurationCol.dnsProvider as AcmeDnsProvider,
+            hostedZoneId: dbConfigurationCol.hostedZoneId ?? ""
+          }
+        : undefined,
       directoryUrl: dbConfigurationCol.directoryUrl,
       accountEmail: dbConfigurationCol.accountEmail,
       eabKid: dbConfigurationCol.eabKid,
       eabHmacKey: dbConfigurationCol.eabHmacKey,
-      dnsResolver: dbConfigurationCol.dnsResolver
+      dnsResolver: dbConfigurationCol.dnsResolver,
+      enableUpstreamRevocation: dbConfigurationCol.enableUpstreamRevocation ?? true
     },
     status: ca.status as CaStatus
   };
@@ -552,18 +557,28 @@ export const executeAcmeOrder = async (
   await blockLocalAndPrivateIpAddresses(acmeCa.configuration.directoryUrl);
   const acmeClient = createAcmeClient(acmeCa, accountKey);
 
-  const appConnection = await appConnectionDAL.findById(acmeCa.configuration.dnsAppConnectionId);
-  const connection = await decryptAppConnection(appConnection, kmsDataKeyService);
+  const dnsAppConnectionId = acmeCa.configuration.dnsAppConnectionId ?? undefined;
+  const dnsProviderConfig = dnsAppConnectionId ? (acmeCa.configuration.dnsProviderConfig ?? undefined) : undefined;
+  const connection =
+    dnsAppConnectionId && dnsProviderConfig
+      ? await decryptAppConnection(await appConnectionDAL.findById(dnsAppConnectionId), kmsDataKeyService)
+      : undefined;
 
   // DNS Made Easy and Azure DNS name records relative to their zone, so "_acme-challenge.www.example.com" in zone
   // "example.com" is written as "_acme-challenge.www". The DNS Made Easy lookup waits for the first challenge, since
   // acme-client skips the challenge callbacks for authorizations the CA already holds as valid, and is shared after.
-  const { provider: dnsProvider, hostedZoneId } = acmeCa.configuration.dnsProviderConfig;
   let dnsMadeEasyZoneName: Promise<string> | undefined;
   const resolveZoneName = async () => {
-    if (dnsProvider === AcmeDnsProvider.AzureDNS) return hostedZoneId.substring(hostedZoneId.lastIndexOf("/") + 1);
-    if (dnsProvider !== AcmeDnsProvider.DNSMadeEasy) return undefined;
-    dnsMadeEasyZoneName ??= getDnsMadeEasyZoneName(connection as TDNSMadeEasyConnection, hostedZoneId, deps);
+    if (!dnsProviderConfig || !connection) return undefined;
+    if (dnsProviderConfig.provider === AcmeDnsProvider.AzureDNS) {
+      return dnsProviderConfig.hostedZoneId.substring(dnsProviderConfig.hostedZoneId.lastIndexOf("/") + 1);
+    }
+    if (dnsProviderConfig.provider !== AcmeDnsProvider.DNSMadeEasy) return undefined;
+    dnsMadeEasyZoneName ??= getDnsMadeEasyZoneName(
+      connection as TDNSMadeEasyConnection,
+      dnsProviderConfig.hostedZoneId,
+      deps
+    );
     return dnsMadeEasyZoneName;
   };
   const challengeRecords = new Map<string, { recordName: string; recordValue: string }>();
@@ -622,13 +637,19 @@ export const executeAcmeOrder = async (
   const order = acmeClient.auto({
     csr,
     email: acmeCa.configuration.accountEmail,
-    challengePriority: ["dns-01"],
+    challengePriority: dnsProviderConfig ? ["dns-01"] : ["dns-01", "http-01"],
     // We skip the built-in challenge verification and rely on our challengeCreateFn/challengeRemoveFn
-    // to handle DNS record management.
+    // to handle DNS record management (or notify upstream directly when no DNS provider is configured).
     skipChallengeVerification: true,
     termsOfServiceAgreed: true,
 
     challengeCreateFn: async (authz, challenge, keyAuthorization) => {
+      if (!dnsProviderConfig || !connection) {
+        throwIfAcmeOrderAborted(abortSignal);
+        await reportProgress(`The certificate authority is validating ${authz.identifier.value}`);
+        return;
+      }
+
       if (challenge.type !== "dns-01") {
         throw new Error("Unsupported challenge type");
       }
@@ -645,11 +666,11 @@ export const executeAcmeOrder = async (
       // Cleanup removes this exact record: resolving the CNAME again could name a different one.
       challengeRecords.set(keyAuthorization, { recordName, recordValue });
 
-      switch (acmeCa.configuration.dnsProviderConfig.provider) {
+      switch (dnsProviderConfig.provider) {
         case AcmeDnsProvider.Route53: {
           await route53UpsertRecord(
             connection as TAwsConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             {
               name: recordName,
               type: "TXT",
@@ -664,7 +685,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.Cloudflare: {
           await cloudflareInsertTxtRecord(
             connection as TCloudflareConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue
           );
@@ -673,7 +694,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.DNSMadeEasy: {
           await dnsMadeEasyInsertTxtRecord(
             connection as TDNSMadeEasyConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue
           );
@@ -682,7 +703,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.AzureDNS: {
           await azureDnsAppendTxtRecord(
             connection as TAzureDnsConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             oidcIssuerService,
@@ -694,7 +715,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.PowerDns: {
           await powerDnsInsertTxtRecord(
             connection as TPowerDnsConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             powerDnsDeps
@@ -705,7 +726,7 @@ export const executeAcmeOrder = async (
           await gcpCloudDnsInsertTxtRecord(
             connection as TGcpConnection,
             { appConnectionDAL, kmsDataKeyService, oidcIssuerService, instanceConfigService },
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             keyStore,
@@ -716,7 +737,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.UltraDNS: {
           await ultraDNSInsertTxtRecord(
             connection as TUltraDNSConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             { keyStore }
@@ -726,7 +747,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.Rfc2136: {
           await rfc2136InsertTxtRecord(
             connection as TRfc2136Connection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             { gatewayV2Service, gatewayPoolService, abortSignal }
@@ -734,7 +755,7 @@ export const executeAcmeOrder = async (
           break;
         }
         default: {
-          throw new Error(`Unsupported DNS provider: ${acmeCa.configuration.dnsProviderConfig.provider as string}`);
+          throw new Error(`Unsupported DNS provider: ${dnsProviderConfig.provider as string}`);
         }
       }
 
@@ -748,15 +769,16 @@ export const executeAcmeOrder = async (
     },
     challengeRemoveFn: async (authz, challenge, keyAuthorization) => {
       await reportProgress(`The certificate authority is issuing the certificate for ${authz.identifier.value}`);
+      if (!dnsProviderConfig || !connection) return;
       const challengeRecord = challengeRecords.get(keyAuthorization);
       if (!challengeRecord) return;
       const { recordName, recordValue } = challengeRecord;
 
-      switch (acmeCa.configuration.dnsProviderConfig.provider) {
+      switch (dnsProviderConfig.provider) {
         case AcmeDnsProvider.Route53: {
           await route53DeleteRecord(
             connection as TAwsConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             {
               name: recordName,
               type: "TXT",
@@ -771,7 +793,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.Cloudflare: {
           await cloudflareDeleteTxtRecord(
             connection as TCloudflareConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue
           );
@@ -780,7 +802,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.DNSMadeEasy: {
           await dnsMadeEasyDeleteTxtRecord(
             connection as TDNSMadeEasyConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue
           );
@@ -789,7 +811,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.AzureDNS: {
           await azureDnsRemoveTxtRecord(
             connection as TAzureDnsConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             oidcIssuerService,
@@ -800,7 +822,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.PowerDns: {
           await powerDnsDeleteTxtRecord(
             connection as TPowerDnsConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             powerDnsDeps
@@ -811,7 +833,7 @@ export const executeAcmeOrder = async (
           await gcpCloudDnsDeleteTxtRecord(
             connection as TGcpConnection,
             { appConnectionDAL, kmsDataKeyService, oidcIssuerService, instanceConfigService },
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             keyStore
@@ -821,7 +843,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.UltraDNS: {
           await ultraDNSDeleteTxtRecord(
             connection as TUltraDNSConnection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             { keyStore }
@@ -831,7 +853,7 @@ export const executeAcmeOrder = async (
         case AcmeDnsProvider.Rfc2136: {
           await rfc2136DeleteTxtRecord(
             connection as TRfc2136Connection,
-            acmeCa.configuration.dnsProviderConfig.hostedZoneId,
+            dnsProviderConfig.hostedZoneId,
             recordName,
             recordValue,
             { gatewayV2Service, gatewayPoolService }
@@ -839,7 +861,7 @@ export const executeAcmeOrder = async (
           break;
         }
         default: {
-          throw new Error(`Unsupported DNS provider: ${acmeCa.configuration.dnsProviderConfig.provider as string}`);
+          throw new Error(`Unsupported DNS provider: ${dnsProviderConfig.provider as string}`);
         }
       }
     }
@@ -986,37 +1008,48 @@ export const AcmeCertificateAuthorityFns = ({
       });
     }
 
-    const { dnsAppConnectionId, directoryUrl, accountEmail, dnsProviderConfig, eabKid, eabHmacKey, dnsResolver } =
-      configuration;
-    const appConnection = await appConnectionDAL.findById(dnsAppConnectionId);
+    const {
+      dnsAppConnectionId,
+      directoryUrl,
+      accountEmail,
+      dnsProviderConfig,
+      eabKid,
+      eabHmacKey,
+      dnsResolver,
+      enableUpstreamRevocation
+    } = configuration;
 
-    if (!appConnection) {
-      throw caAppConnectionNotFoundError(
-        dnsAppConnectionId,
-        ACME_DNS_PROVIDER_APP_CONNECTION_MAP[dnsProviderConfig.provider]
+    if (dnsAppConnectionId && dnsProviderConfig) {
+      const appConnection = await appConnectionDAL.findById(dnsAppConnectionId);
+
+      if (!appConnection) {
+        throw caAppConnectionNotFoundError(
+          dnsAppConnectionId,
+          ACME_DNS_PROVIDER_APP_CONNECTION_MAP[dnsProviderConfig.provider]
+        );
+      }
+
+      validateDnsProviderAppConnection(dnsProviderConfig.provider, dnsAppConnectionId, appConnection.app);
+
+      if (dnsProviderConfig.provider === AcmeDnsProvider.GcpCloudDns) {
+        validateGcpCloudDnsZone(dnsProviderConfig.hostedZoneId);
+      }
+
+      if (dnsProviderConfig.provider === AcmeDnsProvider.Rfc2136) {
+        validateRfc2136Zone(dnsProviderConfig.hostedZoneId);
+      }
+
+      // validates permission to connect
+      await appConnectionService.validateAppConnectionUsageById(
+        appConnection.app as AppConnection,
+        { connectionId: dnsAppConnectionId, projectId },
+        actor
       );
-    }
-
-    validateDnsProviderAppConnection(dnsProviderConfig.provider, dnsAppConnectionId, appConnection.app);
-
-    if (dnsProviderConfig.provider === AcmeDnsProvider.GcpCloudDns) {
-      validateGcpCloudDnsZone(dnsProviderConfig.hostedZoneId);
-    }
-
-    if (dnsProviderConfig.provider === AcmeDnsProvider.Rfc2136) {
-      validateRfc2136Zone(dnsProviderConfig.hostedZoneId);
     }
 
     if (dnsResolver) {
       validateDnsResolver(dnsResolver);
     }
-
-    // validates permission to connect
-    await appConnectionService.validateAppConnectionUsageById(
-      appConnection.app as AppConnection,
-      { connectionId: dnsAppConnectionId, projectId },
-      actor
-    );
 
     const caEntity = await certificateAuthorityDAL.transaction(async (tx) => {
       try {
@@ -1034,16 +1067,21 @@ export const AcmeCertificateAuthorityFns = ({
         await externalCertificateAuthorityDAL.create(
           {
             caId: ca.id,
-            dnsAppConnectionId,
+            dnsAppConnectionId: dnsAppConnectionId ?? null,
             type: CaType.ACME,
             configuration: {
               directoryUrl,
               accountEmail,
-              dnsProvider: dnsProviderConfig.provider,
-              hostedZoneId: dnsProviderConfig.hostedZoneId,
+              ...(dnsProviderConfig
+                ? {
+                    dnsProvider: dnsProviderConfig.provider,
+                    hostedZoneId: dnsProviderConfig.hostedZoneId
+                  }
+                : {}),
               eabKid,
               eabHmacKey,
-              dnsResolver
+              dnsResolver: dnsProviderConfig ? dnsResolver : undefined,
+              enableUpstreamRevocation: enableUpstreamRevocation ?? true
             }
           },
           tx
@@ -1085,55 +1123,77 @@ export const AcmeCertificateAuthorityFns = ({
     // Validated before the transaction: the connection check decrypts through KMS Core, which takes its own connection.
     if (configuration) {
       const { dnsAppConnectionId, dnsProviderConfig, dnsResolver } = configuration;
-      const appConnection = await appConnectionDAL.findById(dnsAppConnectionId);
 
-      if (!appConnection) {
-        throw caAppConnectionNotFoundError(
-          dnsAppConnectionId,
-          ACME_DNS_PROVIDER_APP_CONNECTION_MAP[dnsProviderConfig.provider]
+      if (dnsAppConnectionId && dnsProviderConfig) {
+        const appConnection = await appConnectionDAL.findById(dnsAppConnectionId);
+
+        if (!appConnection) {
+          throw caAppConnectionNotFoundError(
+            dnsAppConnectionId,
+            ACME_DNS_PROVIDER_APP_CONNECTION_MAP[dnsProviderConfig.provider]
+          );
+        }
+
+        validateDnsProviderAppConnection(dnsProviderConfig.provider, dnsAppConnectionId, appConnection.app);
+
+        if (dnsProviderConfig.provider === AcmeDnsProvider.GcpCloudDns) {
+          validateGcpCloudDnsZone(dnsProviderConfig.hostedZoneId);
+        }
+
+        if (dnsProviderConfig.provider === AcmeDnsProvider.Rfc2136) {
+          validateRfc2136Zone(dnsProviderConfig.hostedZoneId);
+        }
+
+        const ca = await certificateAuthorityDAL.findById(id);
+
+        if (!ca) {
+          throw caNotFoundError(id);
+        }
+
+        // validates permission to connect
+        await appConnectionService.validateAppConnectionUsageById(
+          appConnection.app as AppConnection,
+          { connectionId: dnsAppConnectionId, projectId: ca.projectId },
+          actor
         );
-      }
-
-      validateDnsProviderAppConnection(dnsProviderConfig.provider, dnsAppConnectionId, appConnection.app);
-
-      if (dnsProviderConfig.provider === AcmeDnsProvider.GcpCloudDns) {
-        validateGcpCloudDnsZone(dnsProviderConfig.hostedZoneId);
-      }
-
-      if (dnsProviderConfig.provider === AcmeDnsProvider.Rfc2136) {
-        validateRfc2136Zone(dnsProviderConfig.hostedZoneId);
       }
 
       if (dnsResolver) {
         validateDnsResolver(dnsResolver);
       }
-
-      const ca = await certificateAuthorityDAL.findById(id);
-
-      if (!ca) {
-        throw caNotFoundError(id);
-      }
-
-      // validates permission to connect
-      await appConnectionService.validateAppConnectionUsageById(
-        appConnection.app as AppConnection,
-        { connectionId: dnsAppConnectionId, projectId: ca.projectId },
-        actor
-      );
     }
 
     const updatedCa = await certificateAuthorityDAL.transaction(async (tx) => {
       if (configuration) {
-        const { dnsAppConnectionId, directoryUrl, accountEmail, dnsProviderConfig, eabKid, eabHmacKey, dnsResolver } =
-          configuration;
+        const {
+          dnsAppConnectionId,
+          directoryUrl,
+          accountEmail,
+          dnsProviderConfig,
+          eabKid,
+          eabHmacKey,
+          dnsResolver,
+          enableUpstreamRevocation
+        } = configuration;
+        let existingConfig: DBConfigurationColumn | undefined;
+        if (
+          eabHmacKey === UNCHANGED_CREDENTIAL_SENTINEL ||
+          eabHmacKey === undefined ||
+          enableUpstreamRevocation === undefined
+        ) {
+          const existingExternalCa = await externalCertificateAuthorityDAL.findOne({ caId: id, type: CaType.ACME }, tx);
+          existingConfig = existingExternalCa?.configuration as DBConfigurationColumn | undefined;
+        }
+
         let resolvedEabHmacKey = eabHmacKey;
         if (eabHmacKey === UNCHANGED_CREDENTIAL_SENTINEL || eabHmacKey === undefined) {
-          const existingExternalCa = await externalCertificateAuthorityDAL.findOne({ caId: id, type: CaType.ACME }, tx);
-          const existingConfig = existingExternalCa?.configuration as DBConfigurationColumn | undefined;
           resolvedEabHmacKey = existingConfig?.eabHmacKey;
         } else if (eabHmacKey === "") {
           resolvedEabHmacKey = undefined;
         }
+
+        const resolvedEnableUpstreamRevocation =
+          enableUpstreamRevocation ?? existingConfig?.enableUpstreamRevocation ?? true;
 
         await externalCertificateAuthorityDAL.update(
           {
@@ -1141,15 +1201,20 @@ export const AcmeCertificateAuthorityFns = ({
             type: CaType.ACME
           },
           {
-            dnsAppConnectionId,
+            dnsAppConnectionId: dnsAppConnectionId ?? null,
             configuration: {
               directoryUrl,
               accountEmail,
-              dnsProvider: dnsProviderConfig.provider,
-              hostedZoneId: dnsProviderConfig.hostedZoneId,
+              ...(dnsProviderConfig
+                ? {
+                    dnsProvider: dnsProviderConfig.provider,
+                    hostedZoneId: dnsProviderConfig.hostedZoneId
+                  }
+                : {}),
               eabKid,
               eabHmacKey: resolvedEabHmacKey,
-              dnsResolver
+              dnsResolver: dnsProviderConfig ? dnsResolver : undefined,
+              enableUpstreamRevocation: resolvedEnableUpstreamRevocation
             }
           },
           tx
@@ -1334,6 +1399,9 @@ export const AcmeCertificateAuthorityFns = ({
       throw new BadRequestError({ message: `CA is not an ACME certificate authority [caId=${caId}]` });
     }
     const acmeCa = castDbEntryToAcmeCertificateAuthority(ca);
+    if (acmeCa.configuration.enableUpstreamRevocation === false) {
+      return { alreadyRevoked: false };
+    }
 
     const cert = await certificateDAL.findOneLiveFirst({ caId, serialNumber });
     if (!cert) throw certificateNotFoundError({ serialNumber });

@@ -146,7 +146,8 @@ const initialCas = (): TUnifiedCertificateAuthority[] => [
         hostedZoneId: "Z04812343HJ7K2LMNOPQ"
       },
       directoryUrl: "https://acme-v02.api.letsencrypt.org/directory",
-      accountEmail: "pki-team@acme.example"
+      accountEmail: "pki-team@acme.example",
+      enableUpstreamRevocation: true
     }
   },
   {

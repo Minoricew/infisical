@@ -3197,6 +3197,71 @@ describe("certificate revocation behind an approval policy", () => {
       );
     });
   });
+
+  describe("ACME upstream revocation capability", () => {
+    const buildAcmeCa = (enableUpstreamRevocation?: boolean) => ({
+      id: "ca-acme-1",
+      name: "acme-ca",
+      projectId: "project-1",
+      status: "active",
+      enableDirectIssuance: false,
+      externalCa: {
+        id: "ext-acme-1",
+        type: CaType.ACME,
+        configuration: {
+          directoryUrl: "https://acme.example.com/directory",
+          accountEmail: "pki@example.com",
+          ...(enableUpstreamRevocation !== undefined ? { enableUpstreamRevocation } : {})
+        }
+      }
+    });
+
+    it.each([
+      ["explicitly enabled", true],
+      ["not configured on a legacy CA", undefined]
+    ])(
+      "revokes upstream and keeps the certificate active when upstream fails (%s)",
+      async (_label, enableUpstreamRevocation) => {
+        const ctx = buildRevocationService({ ca: buildAcmeCa(enableUpstreamRevocation) });
+        ctx.approvalPolicyService.matchPolicy.mockResolvedValue(null);
+        ctx.certificateAuthorityService.revokeCertificate.mockRejectedValue(
+          new BadRequestError({ message: "ACME CA refused revocation" })
+        );
+
+        await expect(ctx.service.revokeCert(revokeRequest)).rejects.toThrow("ACME CA refused revocation");
+
+        expect(ctx.certificateAuthorityService.revokeCertificate).toHaveBeenCalledWith({
+          caId: "ca-acme-1",
+          serialNumber: applicationCertificate.serialNumber,
+          reason: CrlReason.KEY_COMPROMISE
+        });
+        expect(ctx.certificateDAL.update).not.toHaveBeenCalled();
+        expect(ctx.storedCertificate().status).toBe(CertStatus.ACTIVE);
+      }
+    );
+
+    it("marks the certificate revoked locally only after upstream ACME revocation succeeds", async () => {
+      const ctx = buildRevocationService({ ca: buildAcmeCa(true) });
+      ctx.approvalPolicyService.matchPolicy.mockResolvedValue(null);
+
+      const result = await ctx.service.revokeCert(revokeRequest);
+
+      expect(result.status).toBe(CertificateRevocationStatus.Revoked);
+      expect(ctx.certificateAuthorityService.revokeCertificate).toHaveBeenCalledTimes(1);
+      expect(ctx.storedCertificate().status).toBe(CertStatus.REVOKED);
+    });
+
+    it("skips upstream ACME revocation and revokes locally when enableUpstreamRevocation is false", async () => {
+      const ctx = buildRevocationService({ ca: buildAcmeCa(false) });
+      ctx.approvalPolicyService.matchPolicy.mockResolvedValue(null);
+
+      const result = await ctx.service.revokeCert(revokeRequest);
+
+      expect(result.status).toBe(CertificateRevocationStatus.Revoked);
+      expect(ctx.certificateAuthorityService.revokeCertificate).not.toHaveBeenCalled();
+      expect(ctx.storedCertificate().status).toBe(CertStatus.REVOKED);
+    });
+  });
 });
 
 describe("certificate lookups by serial number", () => {
